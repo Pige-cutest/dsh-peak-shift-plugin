@@ -12,6 +12,7 @@ export interface PeakWindowEntry {
 }
 
 export interface PeakShiftConfig {
+  enabled?: boolean;
   targets?: Array<'goal' | 'headless' | 'subagent' | 'interactive'>;
   windows?: {
     zone?: string;

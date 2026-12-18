@@ -9,10 +9,10 @@ import vm from 'node:vm';
 import { suite, assert } from './helpers.mjs';
 
 /** Evaluate lib/client.js in a sandbox and capture the module registration. */
-function loadBundleEntry() {
+function loadBundleEntry(globals = {}) {
   const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
   const captured = [];
-  const sandbox = { window: { __ModuleLoader__: { load(entry) { captured.push(entry); } } }, console };
+  const sandbox = { console, ...globals, window: { __ModuleLoader__: { load(entry) { captured.push(entry); } } } };
   vm.runInNewContext(source, sandbox);
   assert(captured.length === 1, 'one module registration');
   return captured[0];
@@ -196,7 +196,7 @@ function makeScope(initialSnapshot) {
  * Mock browser-plugin context for the MODERN generation (dsh ≥ 0.1.7-rc.2):
  * a `configForms`-shaped service plus the `settings.plugins.tab` slot.
  */
-function makeModernBrowserCtx(snapshot, namespace = 'peak-shift') {
+function makeModernBrowserCtx(snapshot, namespace = 'peak-shift', slot = 'settings.plugins.tab') {
   const registrations = [];
   const ops = [];
   const formState = {
@@ -255,7 +255,7 @@ function makeModernBrowserCtx(snapshot, namespace = 'peak-shift') {
     },
     slots: {
       inject(slotName, registrar) {
-        if (slotName !== 'settings.plugins.tab') return;
+        if (slotName !== slot) return;
         const result = registrar();
         if (result !== null && typeof result === 'object' && typeof result.next === 'function') {
           for (const registration of result) registrations.push(registration);
@@ -333,7 +333,8 @@ s.test('apply() registers one keyed card on settings.plugin.item with dictionari
 });
 
 s.test('apply() is fail-safe when the slots service throws', () => {
-  const entry = loadBundleEntry();
+  const errors = [];
+  const entry = loadBundleEntry({ console: { error: (...args) => errors.push(args) } });
   const { react } = makeReactStub();
   const client = entry.factory((spec) => react);
   const { scope, mirror } = makeScope(READY_SNAPSHOT);
@@ -342,6 +343,7 @@ s.test('apply() is fail-safe when the slots service throws', () => {
     throw new Error('slot ledger missing');
   };
   client.apply(ctx); // must not throw
+  assert(errors[0]?.[1]?.message === 'slot ledger missing', 'registration failure logged');
 });
 
 s.test('card renders collapsed, opens with stats, stages edits, and saves writes', async () => {
@@ -534,6 +536,72 @@ s.test('modern card renders nothing until the entry form is ready', () => {
   const { options, component } = registrations[0];
   const wrapper = component(options.inject());
   assert(wrapper.type(wrapper.props) === null, 'no trace while unavailable');
+});
+
+s.test('bundle details load and refresh live stats, resume through Connection and clean up polling', async () => {
+  let tick, stopped;
+  const entry = loadBundleEntry({
+    AbortController,
+    setInterval(fn, delay) { tick = fn; assert(delay === 15000, 'poll interval'); return 42; },
+    clearInterval(id) { stopped = id === 42; },
+  });
+  const { react, beginRender } = makeReactStub();
+  let effect;
+  react.useEffect = (fn) => { effect = fn; };
+  const client = entry.factory(() => react);
+  const { ctx, registrations, ops, formState } = makeModernBrowserCtx(MODERN_SNAPSHOT, 'renamed', 'plugins.bundle.config');
+  const calls = [];
+  ctx.connection = { isLoopback: true, rpc: {
+    async call(channel, endpoint, payload, signal) {
+      calls.push({ channel, endpoint, payload, signal });
+      return { ok: true, value: endpoint === 'snapshot' ? READY_SNAPSHOT.base : {
+        stats: READY_SNAPSHOT.base.stats, agents: [],
+      } };
+    },
+  } };
+  client.apply(ctx);
+  const [{ component, options }] = registrations;
+  assert(options.key === 'dsh-peak-shift', 'bundle keyed by package name');
+  const card = component(options.inject());
+  const render = () => { beginRender(); return card.type(card.props); };
+  const button = (tree, key) => elements(tree, 'button').find(b => textsOf(b).includes(key));
+  button(render(), 'title').props.onClick();
+  render();
+  const cleanup = effect();
+  await new Promise(resolve => setImmediate(resolve));
+  const tree = render();
+  assert(textsOf(tree).includes('USD 12.34') && textsOf(tree).includes('session-panel-a'), 'live savings and paused task visible');
+  assert(!textsOf(tree).includes('runtime.hint'), 'no stale fallback');
+  button(tree, 'agents.resume').props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert(!textsOf(render()).includes('session-panel-a'), 'refresh immediately after resume');
+  assert(calls[1].channel === '/dsh-peak-shift' && calls[1].payload.ns === 'renamed', 'uses the actual form namespace');
+  assert(calls[1].endpoint === 'resume' && calls[1].payload.id === 'session-panel-a', 'targeted RPC');
+  await tick();
+  button(render(), 'agents.resumeAll').props.onClick();
+  assert(calls.at(-1).endpoint === 'resume-all' && ops.length === 0, 'direct resume avoids config writes');
+  await new Promise(resolve => setImmediate(resolve));
+  await tick();
+  formState.snapshot = { ...MODERN_SNAPSHOT, writable: false };
+  assert(!button(render(), 'agents.resume') && !button(render(), 'agents.resumeAll'), 'read-only viewer has no actions');
+  cleanup();
+  assert(stopped && calls[0].signal.aborted, 'unmount stops refreshes');
+});
+
+s.test('a refused form mutation retains the draft and shows an error', async () => {
+  const { react, beginRender } = makeReactStub();
+  const client = loadBundleEntry().factory(() => react);
+  const { ctx, registrations } = makeModernBrowserCtx(MODERN_SNAPSHOT);
+  client.apply(ctx);
+  const [{ component, options }] = registrations;
+  const card = component(options.inject());
+  card.props.form.mutate = async () => false;
+  const render = () => { beginRender(); return card.type(card.props); };
+  elements(render(), 'button')[0].props.onClick();
+  elements(render(), 'input').find(i => i.props.value === '09:00-12:00').props.onChange({ target: { value: '08:00-12:00' } });
+  await elements(render(), 'button').find(b => textsOf(b).includes('save')).props.onClick();
+  const tree = render();
+  assert(textsOf(tree).includes('saveFailed') && textsOf(tree).includes('unsaved'), 'refused edits stay staged');
 });
 
 export const run = () => s.run();

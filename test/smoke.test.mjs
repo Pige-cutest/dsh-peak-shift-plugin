@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import { suite, assert } from './helpers.mjs';
 import { createWindowPolicy } from '../lib/windows.js';
 import { PeakShiftRuntime } from '../lib/runtime.js';
-import { apply } from '../lib/index.js';
+import { apply, Config } from '../lib/index.js';
+import { unwrapDeep } from '../lib/compat.js';
+import * as settingsApi from '@deepseek-ai/dsh-settings';
 
 // Every state-dir teardown goes through removeStateDir(): a host path can still
 // be flushing a sidecar write (the runtime persists asynchronously, and the
@@ -106,8 +108,8 @@ function makeMockSettings() {
 }
 
 /** Emit a captured event with a payload. */
-function emit(listeners, event, payload) {
-  for (const listener of listeners.get(event) ?? []) listener(payload);
+function emit(listeners, event, ...args) {
+  for (const listener of listeners.get(event) ?? []) listener(...args);
 }
 
 /** Minimal agent whose scope has NO `tools` (graceful-skip path) and a working effect(). */
@@ -138,10 +140,15 @@ function makeMockAgent(id) {
 
 const s = suite('smoke');
 
+// These cases exercise the actual legacy installer, which is no longer exported
+// on modern dsh. The modern provider and panel tests run in both environments.
+function legacyTest(desc, run) {
+  if (typeof settingsApi.installSettingsSection === 'function') s.test(desc, run);
+}
+
 s.test('plugin modules load and Config validates the official default rule', async () => {
-  const { Config } = await import('../lib/index.js');
   const res = await Config['~standard'].validate({});
-  const value = res.value;
+  const value = unwrapDeep(res.value);
   assert(value !== undefined && typeof value === 'object', 'empty config validates');
   assert(value.windows.zone === 'Asia/Shanghai', 'default zone is Asia/Shanghai');
   const peak = value.windows.peak[0];
@@ -265,7 +272,6 @@ s.test('defer mode with an aborted signal exits immediately with reject', async 
 });
 
 s.test('poll() iterates runtimes, not cleanup disposers (regression)', async () => {
-  const { Config } = await import('../lib/index.js');
   const validated = Config['~standard'].validate({}).value;
   const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
   try {
@@ -283,8 +289,7 @@ s.test('poll() iterates runtimes, not cleanup disposers (regression)', async () 
   }
 });
 
-s.test('settings hot-reload toggle disables the pre-step gate', async () => {
-  const { Config } = await import('../lib/index.js');
+legacyTest('settings hot-reload toggle disables the pre-step gate', async () => {
   const validated = Config['~standard'].validate({}).value;
   const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
   const originalNow = Date.now;
@@ -325,8 +330,7 @@ s.test('settings hot-reload toggle disables the pre-step gate', async () => {
   }
 });
 
-s.test('settings window edits hot-rebuild the live policy (invalid input keeps the previous one)', async () => {
-  const { Config } = await import('../lib/index.js');
+legacyTest('settings window edits hot-rebuild the live policy (invalid input keeps the previous one)', async () => {
   const validated = Config['~standard'].validate({}).value;
   const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
   const originalNow = Date.now;
@@ -368,8 +372,7 @@ s.test('settings window edits hot-rebuild the live policy (invalid input keeps t
   }
 });
 
-s.test('poll() publishes aggregated savings onto the settings base, surviving agent disposal', async () => {
-  const { Config } = await import('../lib/index.js');
+legacyTest('poll() publishes aggregated savings onto the settings base, surviving agent disposal', async () => {
   const validated = Config['~standard'].validate({}).value;
   const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
   const originalNow = Date.now;
@@ -394,7 +397,7 @@ s.test('poll() publishes aggregated savings onto the settings base, surviving ag
     emit(listeners, 'agent/created', { agent: agentB });
 
     Date.now = () => PEAK;
-    intervals[0](); // one poll tick: refreshStats() runs first, before the enabled check
+    intervals[0](); // publish one snapshot
 
     const base = settings.baseOf('peak-shift');
     assert(base !== undefined, 'namespace registered with our base object');
@@ -420,8 +423,7 @@ s.test('poll() publishes aggregated savings onto the settings base, surviving ag
   }
 });
 
-s.test('aggregate stats are seeded from sidecar files before any agent exists', async () => {
-  const { Config } = await import('../lib/index.js');
+legacyTest('aggregate stats are seeded from sidecar files before any agent exists', async () => {
   const validated = Config['~standard'].validate({}).value;
   const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
   const originalNow = Date.now;
@@ -450,8 +452,7 @@ s.test('aggregate stats are seeded from sidecar files before any agent exists', 
   }
 });
 
-s.test('agents snapshot lands on the base and the card resume command releases a parked agent', async () => {
-  const { Config } = await import('../lib/index.js');
+legacyTest('agents snapshot lands on the base and the card resume command releases a parked agent', async () => {
   const validated = Config['~standard'].validate({}).value;
   const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
   const originalNow = Date.now;
@@ -548,7 +549,7 @@ function makeModernSettings() {
       mockCtx.get = (name) => (name === 'settings' ? settings : undefined);
       mockCtx.inject = (deps, callback) => {
         if (!deps.includes('settings')) return;
-        callback({ settings, effect: (fn) => { fn(); return () => {}; }, get: () => settings });
+        callback({ settings, on: mockCtx.on, effect: (fn) => { fn(); return () => {}; }, get: () => settings });
       };
     },
   };
@@ -568,7 +569,6 @@ function modernFormValue(overrides = {}) {
 }
 
 s.test('modern settings: the projected Config form drives the switch and the window policy', async () => {
-  const { Config } = await import('../lib/index.js');
   const validated = Config['~standard'].validate({}).value;
   const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
   const originalNow = Date.now;
@@ -630,7 +630,6 @@ s.test('modern settings: the projected Config form drives the switch and the win
 });
 
 s.test('modern settings: a disabled form resumes paused tasks and never strands them', async () => {
-  const { Config } = await import('../lib/index.js');
   const validated = Config['~standard'].validate({}).value;
   const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
   const originalNow = Date.now;
@@ -666,7 +665,6 @@ s.test('modern settings: a disabled form resumes paused tasks and never strands 
 });
 
 s.test('modern settings: the control channel is consumed through the entry form', async () => {
-  const { Config } = await import('../lib/index.js');
   const validated = Config['~standard'].validate({}).value;
   const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
   const originalNow = Date.now;
@@ -706,7 +704,6 @@ s.test('modern settings: the control channel is consumed through the entry form'
 });
 
 s.test('modern settings: an explicit settingsNamespace pins the entry id', async () => {
-  const { Config } = await import('../lib/index.js');
   const validated = Config['~standard'].validate({}).value;
   const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
   const originalNow = Date.now;
@@ -744,7 +741,6 @@ s.test('modern settings: an explicit settingsNamespace pins the entry id', async
 });
 
 s.test('a composition with no settings control plane still gates from the composition config', async () => {
-  const { Config } = await import('../lib/index.js');
   const validated = Config['~standard'].validate({}).value;
   const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
   const originalNow = Date.now;
@@ -770,6 +766,162 @@ s.test('a composition with no settings control plane still gates from the compos
     Date.now = originalNow;
     await removeStateDir(stateDir);
   }
+});
+
+s.test('disabled volatile config is respected even before the settings service becomes ready', async () => {
+  const { ctx, listeners } = makeMockCtx();
+  const config = Config({ targets: ['interactive'], windows: { peak: [{ ranges: ['00:00-00:00'] }] } });
+  apply(ctx, { ...config, enabled: Object.freeze({ get: () => false }) });
+  const agent = makeMockAgent('session-disabled');
+  delete agent.session.events;
+  emit(listeners, 'agent/created', { agent });
+  const [gate] = agent._listeners.get('agent/pre-step');
+  const result = await gate({ messages: [{ id: 'a' }] }, () => 'open');
+  assert(result === 'open', 'a false ref stays disabled');
+});
+
+s.test('live panel restricts access, restores one task through the peak and accounts off-peak usage', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
+  const originalNow = Date.now;
+  try {
+    // The last minute is still peak, even with five minutes of lead time.
+    Date.now = () => Date.UTC(2026, 7, 24, 3, 59);
+    const { ctx, listeners, intervals } = makeMockCtx();
+    const settings = makeModernSettings();
+    settings.set('peak-shift', modernFormValue());
+    settings.mountInto(ctx);
+    const inject = ctx.inject;
+    let handle, command;
+    const operator = {};
+    ctx.inject = (deps, callback) => {
+      if (deps.includes('commands')) callback({ commands: { register(def) { command = def; } } });
+      if (deps.includes('connection')) callback({ connection: { operator, rpc: {
+        handle(channel, handler) {
+          assert(channel === '/dsh-peak-shift', 'dedicated channel');
+          handle = handler;
+        },
+      } } });
+      inject(deps, callback);
+    };
+    apply(ctx, Config({ targets: ['interactive'], stateDir }));
+    const owner = { principal: { kind: 'owner' } };
+    const call = (method, id, peer = owner) => handle(method, { ns: 'peak-shift', id }, new AbortController().signal, peer);
+    const agents = ['task-a', 'task-b'].map((id) => {
+      const agent = makeMockAgent(id);
+      delete agent.session.events;
+      agent.steered = [];
+      agent.steer = message => agent.steered.push(message);
+      emit(listeners, 'agent/created', { agent });
+      return agent;
+    });
+    const gate = (agent) => agent._listeners.get('agent/pre-step')[0](
+      { messages: [{ id: agent.id, content: 'private prompt' }], turn: 1, step: 1, signal: new AbortController().signal },
+      () => ({ kind: 'enter' }),
+    );
+    for (const agent of agents) assert((await gate(agent)).kind === 'reject', 'request parked');
+    assert(!(await call('snapshot', undefined, { principal: { kind: 'guest' } })).ok, 'reject non-owner');
+    assert(!(await call('snapshot', undefined, {})).ok, 'reject unrecognized peer');
+    const snapshot = (await call('snapshot', undefined, operator)).value;
+    assert(snapshot.agents.length === 2 && snapshot.agents.every(a => a.paused && a.park === 1), 'both tasks paused');
+    assert(!JSON.stringify(snapshot).includes('private prompt'), 'no message content');
+    settings.writable = false;
+    assert(!(await call('resume-all')).ok, 'read-only cannot resume');
+    settings.writable = true;
+    assert(!(await call('resume')).ok, 'missing id never resumes all');
+    const [a, b] = agents;
+    const result = await call('resume', a.id);
+    assert(result.ok && !result.value.agents[0].paused && result.value.agents[1].paused, 'only the selected task resumed');
+    intervals[0]();
+    assert((await gate(a)).kind === 'enter', 'not immediately parked again');
+    assert(a.steered.length === 1 && b.steered.length === 0, 'released exactly once');
+    Date.now = () => Date.UTC(2026, 7, 24, 4, 10);
+    intervals[0]();
+    await new Promise(resolve => setImmediate(resolve));
+    assert(b.steered.length === 1, 'automatic resume');
+    for (const agent of agents) {
+      for (const [type, data] of [
+        ['turn/start', { turn: 2 }],
+        ['user/message', { id: agent.id }],
+        ['assistant/message', { turn: 2, step: 1, usage: { inputTokens: 1e6 } }],
+      ]) emit(listeners, 'session/event', agent.session, { type, data });
+    }
+    emit(listeners, 'agent/disposed', { agent: b });
+    const { stats, agents: roster } = (await call('snapshot')).value;
+    assert(roster.length === 1 && roster[0].shiftedRequests === 0, 'manual peak release earns no savings');
+    assert(stats.shiftedRequests === 1 && stats.savedEstimate === 1, 'disposed session keeps its last usage');
+    const status = await command.handler({ rawInput: 'status' });
+    assert(status.text.includes('CNY 1.00'), 'slash command includes live totals');
+    Date.now = () => Date.UTC(2026, 7, 24, 7);
+    assert((await gate(a)).kind === 'reject', 'next peak gates again');
+    assert((await call('resume-all')).ok && a.steered.length === 2, 'resume all');
+    assert(settings.updates.length === 0, 'runtime RPCs do not edit the user configuration');
+    emit(listeners, 'agent/disposed', { agent: a });
+  } finally {
+    Date.now = originalNow;
+    await removeStateDir(stateDir);
+  }
+});
+
+s.test('a restored sidecar releases a held batch once when reopened off-peak', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
+  try {
+    const agent = makeMockAgent('restored');
+    writeFileSync(join(stateDir, 'restored.json'), JSON.stringify({
+      version: 1, state: 'paused', parkQueue: [{ id: 'held' }], stats: { shiftedRequests: 3, savedEstimate: 1 },
+    }));
+    const received = [];
+    agent.steer = message => received.push(message);
+    const { ctx } = makeMockCtx();
+    const config = unwrapDeep(Config({ targets: ['interactive'], stateDir }));
+    const policy = createWindowPolicy({ zone: 'Asia/Shanghai', peak: [] });
+    const runtime = new PeakShiftRuntime(ctx, config, agent, undefined, policy, { headless: false });
+    await runtime.onSessionStart();
+    await runtime.onSessionStart();
+    assert(received.length === 1 && received[0].id === 'held', 'restored once');
+    runtime.onEvent({ type: 'turn/start', data: { turn: 2 } });
+    runtime.onEvent({ type: 'user/message', data: received[0] });
+    runtime.onEvent({ type: 'assistant/message', data: { turn: 2, step: 1, usage: { outputTokens: 1e6 } } });
+    await runtime.dispose();
+    const next = new PeakShiftRuntime(ctx, config, agent, undefined, policy, { headless: false });
+    assert(next.parkQueue.length === 0 && next.stats.totals.savedEstimate === 5, 'new totals and empty queue are durable');
+  } finally {
+    await removeStateDir(stateDir);
+  }
+});
+
+s.test('manual resume wakes a deferred step without claiming peak savings', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'peak-shift-test-'));
+  const { ctx } = makeMockCtx();
+  const agent = makeMockAgent('deferred');
+  const config = unwrapDeep(Config({ stateDir, mode: 'defer', targets: ['interactive'] }));
+  const policy = createWindowPolicy({ zone: 'Asia/Shanghai', peak: [{ ranges: ['00:00-00:00'] }] });
+  const runtime = new PeakShiftRuntime(ctx, config, agent, undefined, policy, { headless: false });
+  const signal = AbortSignal.timeout(2000);
+  try {
+    const pending = runtime.gate({ turn: 1, step: 1, signal, messages: [] }, () => 'open');
+    await new Promise(resolve => setImmediate(resolve));
+    assert(runtime.isPaused(), 'waiting on the gate');
+    await runtime.manualResume();
+    assert(await pending === 'open', 'woken before abort');
+    runtime.onEvent({ type: 'assistant/message', data: { turn: 1, step: 1, usage: { outputTokens: 1e6 } } });
+    assert(runtime.stats.totals.shiftedRequests === 0, 'no savings for a peak execution');
+  } finally {
+    await runtime.dispose();
+    await removeStateDir(stateDir);
+  }
+});
+
+s.test('a downstream step failure does not trigger a second request', async () => {
+  const { ctx } = makeMockCtx();
+  const runtime = new PeakShiftRuntime(ctx, unwrapDeep(Config({})), makeMockAgent('next-failure'), undefined,
+    createWindowPolicy({ zone: 'Asia/Shanghai', peak: [] }), { headless: false });
+  let calls = 0;
+  const failure = new Error('downstream');
+  const result = await runtime.gate({ messages: [] }, async () => {
+    calls++;
+    throw failure;
+  }).catch(error => error);
+  assert(result === failure && calls === 1, 'the downstream error is propagated once');
 });
 
 export const run = () => s.run();

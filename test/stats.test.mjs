@@ -18,19 +18,15 @@ s.test('computeSavings applies the per-million table and the peak/off-peak delta
 });
 
 s.test('official DeepSeek price table: flash preset bills CNY peak prices with half-price off-peak', () => {
-  // https://api-docs.deepseek.com/zh-cn/quick_start/pricing — v4-flash:
-  // 命中 0.10 / 未命中 3.0 / 输出 9.0 (CNY per million, peak);空闲五折。
+  // https://api-docs.deepseek.com/zh-cn/quick_start/pricing (deepseek-flash)
   const pricing = { ...DEEPSEEK_PRICING.flash, model: 'flash', peakFactor: 1, offPeakFactor: 0.5 };
-  assert(effectivePerMillion(pricing).input === 3.0, 'cache-miss input price');
-  assert(effectivePerMillion(pricing).cacheRead === 0.1, 'cache-hit input price');
-  assert(effectivePerMillion(pricing).output === 9.0, 'output price');
+  assert(effectivePerMillion(pricing).input === 2, 'cache-miss input price');
+  assert(effectivePerMillion(pricing).cacheRead === 0.04, 'cache-hit input price');
+  assert(effectivePerMillion(pricing).output === 8, 'output price');
   assert(effectivePerMillion(pricing).cacheWrite === 0, 'no separate cache-write category');
-  // 1M uncached input at peak costs 3.0 CNY; shifting it off-peak saves half.
-  assertNear(computeSavings({ inputTokens: 1000000 }, pricing), 1.5, 1e-9, 'saved CNY for 1M uncached input');
-  // 1M cache hit: 0.10 peak -> 0.05 saved.
-  assertNear(computeSavings({ cacheReadTokens: 1000000 }, pricing), 0.05, 1e-9, 'saved CNY for 1M cache hit');
-  // 1M output: 9.0 peak -> 4.5 saved.
-  assertNear(computeSavings({ outputTokens: 1000000 }, pricing), 4.5, 1e-9, 'saved CNY for 1M output');
+  assertNear(computeSavings({ inputTokens: 1000000 }, pricing), 1, 1e-9, 'saved CNY for 1M uncached input');
+  assertNear(computeSavings({ cacheReadTokens: 1000000 }, pricing), 0.02, 1e-9, 'saved CNY for 1M cache hit');
+  assertNear(computeSavings({ outputTokens: 1000000 }, pricing), 4, 1e-9, 'saved CNY for 1M output');
 });
 
 s.test('official price table: pro preset', () => {
@@ -87,6 +83,17 @@ s.test('park-mode tracker attributes via the resumed message id', () => {
   assert(tracker.totals.shiftedRequests === 1, 'parked request counted');
   // base = (2e6*0.27 + 1e5*1.1)/1e6 = 0.65; saved = 0.325
   assertNear(tracker.totals.savedEstimate, 0.325, 1e-9, 'parked savings');
+});
+
+s.test('live events count a re-steered batch only once, including a deferred continuation', () => {
+  const tracker = createStatsTracker(PRICING);
+  tracker.noteParked(['a', 'b']);
+  tracker.noteDeferred(3, 1);
+  tracker.onEvent({ type: 'turn/start', data: { turn: 3 } });
+  for (const id of ['a', 'b']) tracker.onEvent({ type: 'user/message', data: { id } });
+  const event = { type: 'assistant/message', data: { turn: 3, step: 1, usage: { inputTokens: 1e6 } } };
+  assert(tracker.onEvent(event), 'folded a new usage event');
+  assert(!tracker.onEvent(event) && tracker.totals.shiftedRequests === 1, 'no duplicate attribution');
 });
 
 s.test('ingest is incremental (cursor advances)', () => {

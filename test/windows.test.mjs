@@ -81,6 +81,19 @@ s.test('midnight-crossing range', () => {
   assert(end === at('2026-08-25', '06:00'), `next off-peak from Mon 23:00 should be Tue 06:00, got ${end === undefined ? 'undefined' : new Date(end).toISOString()}`);
 });
 
+s.test('an overnight shift belongs to its start day, including across months', () => {
+  const p = createWindowPolicy({ zone: 'Asia/Shanghai', peak: [{ days: ['mon'], ranges: ['22:00-06:00'] }] });
+  assert(!p.isPeak(at('2026-08-31', '05:00')), 'Sunday night is excluded');
+  const t = at('2026-09-01', '02:00');
+  assert(p.isPeak(t), 'Monday night extends into Tuesday');
+  assert(p.nextOffPeakAt(t) === at('2026-09-01', '06:00'), 'end is this morning');
+});
+
+s.test('a nested range does not release a hold early', () => {
+  const p = createWindowPolicy({ zone: 'Asia/Shanghai', peak: [{ ranges: ['09:00-12:00', '10:00-11:00'] }] });
+  assert(p.nextOffPeakAt(at('2026-08-24', '10:45')) === at('2026-08-24', '12:00'), 'actual transition');
+});
+
 s.test('empty peak list means always off-peak', () => {
   const p = createWindowPolicy({ zone: 'Asia/Shanghai', peak: [] });
   assert(p.isPeak(Date.now()) === false, 'no peak ranges -> off-peak');
@@ -96,6 +109,9 @@ s.test('parseTimeRange rejects malformed input', () => {
   threw = false;
   try { parseTimeRange('25:00-26:00'); } catch { threw = true; }
   assert(threw, 'out-of-range hours rejected');
+  threw = false;
+  try { parseTimeRange('09:65-12:00'); } catch { threw = true; }
+  assert(threw, 'out-of-range minutes rejected');
 });
 
 s.test('weekday numbers and short names both work', () => {
